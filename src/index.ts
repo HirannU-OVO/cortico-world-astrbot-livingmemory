@@ -11,7 +11,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 
 import {
-  buildStatusGroups,
   LIVINGMEMORY_CONFIG_GROUPS,
   LIVINGMEMORY_DEFAULTS,
   type LivingMemoryConfig,
@@ -22,12 +21,23 @@ import {
   type LivingMemoryHealth,
   type ManifestToolDef,
   type ManifestResponse,
+  type MemorySearchResult,
 } from './client.ts';
 import { eventToTurn } from './capture.ts';
 import { resolveMemoryMode, resolveSessionFromUmo } from './session.ts';
 import { EXTENSION_VERSION } from './version.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
+const LOCAL_TOOLS = JSON.parse(readFileSync(new URL('./contract.json', import.meta.url), 'utf8'))
+  .tools as Record<string, ManifestToolDef>;
+const RUNTIME_SCOPE_PARAMETERS = new Set(['session_id', 'persona_id', 'memory_mode', 'user_id', 'extra_scopes']);
+
+interface RecallBlock {
+  text: string;
+  count: number;
+  used: number;
+  fingerprints: string[];
+}
 
 /** 用户正文事件类型：只有这些进检索 query。 */
 const USER_MESSAGE_TYPES = new Set([
@@ -37,10 +47,6 @@ const USER_MESSAGE_TYPES = new Set([
   'desktop-pet.speech',
 ]);
 
-/**
- * 近期已投过的记忆正文（LRU）。
- * 容量必须不小于单轮条数，否则同一轮注入的条目会把自己挤出窗口，去重当场失效。
- */
 /**
  * 把 mem_search 的入参整理成一句可读的「关键词」标签。
  * queries 有值就拼多段（用 + 连接），否则用单段 query；都为空返回空串。
@@ -53,6 +59,7 @@ function describeQueryLabel(args: Record<string, any>): string {
   return String(args?.query ?? '').trim();
 }
 
+/** 近期已投递的稳定记忆 ID（旧桥回落正文前缀）。 */
 class RecentRecallWindow {
   private capacity: number;
   private readonly order: string[] = [];
@@ -112,7 +119,8 @@ class RecentRecallWindow {
 
 /** 记忆发生时间标签；超过一周加「以前·」前缀，让模型自己判断新旧。 */
 function formatDateTag(raw: unknown): string {
-  const value = Number(raw ?? 0);
+  const text = String(raw ?? '').trim();
+  const value = text && !/^\d+(?:\.\d+)?$/.test(text) ? new Date(text).getTime() : Number(raw ?? 0);
   if (!Number.isFinite(value) || value <= 0) return '';
   const ms = value > 1e11 ? value : value * 1000;
   const when = new Date(ms);
@@ -153,6 +161,7 @@ function pickUserTexts(events: unknown[], matchUmo = ''): string[] {
       .trim();
     if (
       cleaned.length >= 2 &&
+      !/^-\s*\[ID:\s*[^\]]+\]/.test(cleaned) &&
       !/^-\s*\[(?:20\d{2}-\d{2}-\d{2}\b|(?:以前·)?\d{1,2}月\d{1,2}日\])/.test(cleaned) &&
       !/^用户档案[：:]/.test(cleaned) &&
       !/^\[(?:system|唤醒器|应用更新|群聊上下文\b)/i.test(cleaned)
@@ -168,6 +177,7 @@ export class LivingMemoryWorld implements World {
   private host: WorldHost | null = null;
   private client: LivingMemoryClient;
   private captureTimer: ReturnType<typeof setInterval> | null = null;
+  private captureTimerInterval = 0;
   /** 独立的召回轮询：与自动收集解耦 */
   private recallTimer: ReturnType<typeof setInterval> | null = null;
   /** 召回轮询自己的游标 */
@@ -196,6 +206,10 @@ export class LivingMemoryWorld implements World {
   private recentInboundSession = '';
   /** 捕获流最近一次观察到的入站会话（含输入通道预写消息），用于防止 desktop-pet.self 串线到私聊 */
   private lastCapturedInboundSession = '';
+  private lastCapturedChannel: 'desktop' | 'qq' | '' = '';
+  private readonly recallConfigOverrides = new Map<keyof LivingMemoryConfig, { source: unknown; value: unknown }>();
+  private recentInboundCursor = 0;
+  private recentInboundUserId = '';
   private liveRecallEpoch = 0;
   /** 最近一次会话边界：启动首批 / handoff 首批 / 正常批次 */
   private batchBoundaryReason: 'startup' | 'handoff' | 'none' = 'startup';
@@ -221,6 +235,7 @@ export class LivingMemoryWorld implements World {
   private lastError: string | null = null;
   private probeCount = 0;
   private isProbing = false;
+  private healthPromise: Promise<LivingMemoryHealth | null> | null = null;
 
   /** 动态工具集合与清单状态 */
   private activeTools: ToolDef[] = [];
@@ -245,31 +260,35 @@ export class LivingMemoryWorld implements World {
    * 异步探测桥接服务状态并更新缓存
    */
   async probeHealth(): Promise<LivingMemoryHealth | null> {
-    if (this.isProbing) return this.lastHealth;
+    if (this.healthPromise) return this.healthPromise;
     this.isProbing = true;
-    try {
-      const health = await this.client.health();
-      this.refreshConfigKeyPresence();
-      const wasUnknown = this.lastHealth === null;
-      this.lastHealth = health;
-      if (wasUnknown && (this.captureWaitLogged || this.recallWaitLogged) && !this.healthResumeLogged) {
-        this.healthResumeLogged = true;
-        this.captureWaitLogged = false;
-        this.recallWaitLogged = false;
-        this.host?.log?.info?.('[LivingMemory] 桥已探测到，恢复写入与召回');
+    this.healthPromise = Promise.resolve().then(async () => {
+      try {
+        const health = await this.client.health();
+        this.refreshConfigKeyPresence();
+        const wasUnknown = this.lastHealth === null;
+        this.lastHealth = health;
+        if (wasUnknown && (this.captureWaitLogged || this.recallWaitLogged) && !this.healthResumeLogged) {
+          this.healthResumeLogged = true;
+          this.captureWaitLogged = false;
+          this.recallWaitLogged = false;
+          this.host?.log?.info?.('[LivingMemory] 桥已探测到，恢复写入与召回');
+        }
+        this.lastError = null;
+        this.probeCount++;
+        return health;
+      } catch (err: any) {
+        this.lastHealth = null;
+        this.healthResumeLogged = false;
+        this.lastError = err?.message || String(err);
+        this.probeCount++;
+        return null;
+      } finally {
+        this.isProbing = false;
+        this.healthPromise = null;
       }
-      this.lastError = null;
-      this.probeCount++;
-      return health;
-    } catch (err: any) {
-      this.lastHealth = null;
-      this.healthResumeLogged = false;
-      this.lastError = err?.message || String(err);
-      this.probeCount++;
-      return null;
-    } finally {
-      this.isProbing = false;
-    }
+    });
+    return this.healthPromise;
   }
 
   /** 直接读部署 config.json，判断用户配置里是否真的写过这个键。 */
@@ -329,6 +348,7 @@ export class LivingMemoryWorld implements World {
 
   /** 从单条事件提取入站会话标识（含输入通道预写消息，仅用于活跃会话追踪与防串线，不触发写入）。 */
   private observeInboundSession(event: EventEnvelope): string | null {
+    if (event.origin === 'internal') return null;
     const meta = (event.meta || {}) as Record<string, unknown>;
     const type = event.type || '';
     if (type === 'qq.message' || type === 'astrbot.message') {
@@ -349,6 +369,57 @@ export class LivingMemoryWorld implements World {
       return this.resolveSession(undefined) || 'desktop:local';
     }
     return null;
+  }
+
+  /**
+   * 统一解析主动工具使用的会话。
+   * 工具 schema 不再要求模型填写 session_id；运行时按当前对话上下文补齐。
+   */
+  private resolveActiveToolSession(explicitArg?: unknown): string | null {
+    this.refreshActiveInbound();
+    const explicit = typeof explicitArg === 'string' ? explicitArg.trim() : '';
+    if (explicit) return explicit;
+
+    const configured = String(this.liveCfg('sessionId', '') || '').trim();
+    if (configured) return configured;
+
+    const inbound = String(this.recentInboundSession || this.lastCapturedInboundSession || '').trim();
+    if (inbound) {
+      // 无法识别的群聊不能回落到默认私聊；标记本身也不是可发送的 session。
+      if (inbound === 'group:unknown') return null;
+      if (inbound !== 'desktop:local') {
+        return this.resolveSession(inbound, { allowDefaultFallback: false }) || inbound;
+      }
+    }
+
+    const healthSession = String(
+      this.lastHealth?.resolved_session_id || this.lastHealth?.default_session_id || '',
+    ).trim();
+    return healthSession || null;
+  }
+
+  /** 两个自动开关都关闭时，主动工具仍从事件流取得本轮会话和说话人。 */
+  private refreshActiveInbound(): void {
+    const store = this.host?.store;
+    const latest = store?.latestCursor?.() ?? 0;
+    if (!store?.range || latest <= this.recentInboundCursor) return;
+    try {
+      const events = store.range({ fromCursor: Math.max(this.recentInboundCursor + 1, latest - 2000), toCursor: latest }) ?? [];
+      for (const event of events) this.rememberInboundSession(event);
+      this.recentInboundCursor = latest;
+    } catch { /* 暂时无法读事件流时保留已有作用域。 */ }
+  }
+
+  private rememberInboundSession(event: EventEnvelope): string | null {
+    const session = this.observeInboundSession(event);
+    if (!session) return null;
+    const cursor = Number((event as any).cursor) || 0;
+    if (cursor && cursor < this.recentInboundCursor) return session;
+    const meta = (event.meta || {}) as Record<string, any>;
+    this.recentInboundSession = session;
+    this.recentInboundUserId = String(meta.sender_id || meta.senderId || meta.user_id || meta.sender?.id || meta.sender?.user_id || '').trim();
+    if (cursor) this.recentInboundCursor = cursor;
+    return session;
   }
 
   /** 会话：事件 umo 优先；无 umo 时才用显式配置；最后按需回落桥默认。 */
@@ -404,13 +475,16 @@ export class LivingMemoryWorld implements World {
           return;
         }
 
+        this.manifestCatalog = manifest.catalog || [];
         // 若 revision 产生变化则重建动态工具表（热更新）
         if (manifest.revision && manifest.revision !== this.manifestRevision) {
           this.manifestRevision = manifest.revision;
-          this.manifestCatalog = manifest.catalog || [];
 
           const dynamicTools: ToolDef[] = [];
           for (const tool of manifest.tools || []) {
+            // 状态诊断通过 WebUI 与 /api/health 展示，不占用每轮 LLM schema。
+            if (tool.name === 'mem_status') continue;
+            if (tool.available === false) continue;
             dynamicTools.push(this.buildDynamicToolDef(tool));
           }
 
@@ -425,7 +499,7 @@ export class LivingMemoryWorld implements World {
           }
         }
       } catch (err: any) {
-        // 失败时保持现有工具集或 fallback 最小三件套兜底
+        // 失败时保持现有工具集或最小读写入口兜底
         if (!this.activeTools.length) {
           this.activeTools = this.fallbackTools();
         }
@@ -444,7 +518,7 @@ export class LivingMemoryWorld implements World {
     return {
       name: tool.name,
       description: tool.description,
-      parameters: tool.parameters,
+      parameters: this.hideRuntimeScopeParameters(tool.parameters),
       tags: tool.tags || (tool.http_method.toUpperCase() === 'GET' ? ['read'] : ['write']),
       handler: async (args: Record<string, any>) => {
         return await this.handleDynamicTool(tool, args);
@@ -452,16 +526,54 @@ export class LivingMemoryWorld implements World {
     };
   }
 
+  /** 会话/人格由运行时根据当前事件注入，避免模型在 schema 中猜跨会话作用域。 */
+  private hideRuntimeScopeParameters(parameters: Record<string, any>): Record<string, any> {
+    const schema = JSON.parse(JSON.stringify(parameters || {}));
+    if (schema.properties) {
+      for (const key of RUNTIME_SCOPE_PARAMETERS) delete schema.properties[key];
+    }
+    if (Array.isArray(schema.required)) {
+      schema.required = schema.required.filter((key: string) => !RUNTIME_SCOPE_PARAMETERS.has(key));
+    }
+    return schema;
+  }
+
   /**
    * 动态工具执行分发与回执结构化
    */
   private async handleDynamicTool(tool: ManifestToolDef, args: Record<string, any>): Promise<string> {
     try {
-      const res = await this.client.callTool(tool.name, tool.endpoint, tool.http_method, args);
+      const input = args && typeof args === 'object' ? args : {};
+      const activeSession = this.resolveActiveToolSession(input.session_id);
+      const needsSession = tool.http_method.toUpperCase() !== 'GET' && tool.name !== 'mem_status';
+      if (needsSession && !activeSession && this.lastHealth?.usage_mode !== 'local') {
+        return '⚠ 缺少会话作用域 (session_id)：请先发送一条桌宠或 QQ 消息后再调用记忆工具。';
+      }
+      if (tool.name === 'mem_search' && !describeQueryLabel(input)) return '⚠ 错误：query 与 queries 至少提供一个。';
+      const toolArgs = { ...input };
+      delete toolArgs.session_id;
+      if (activeSession) toolArgs.session_id = activeSession;
+      const properties = tool.parameters?.properties || {};
+      if (properties.persona_id) {
+        delete toolArgs.persona_id;
+        const persona = this.bridgePersona();
+        if (persona) toolArgs.persona_id = persona;
+      }
+      if (properties.memory_mode) toolArgs.memory_mode = this.memoryMode();
+      if (properties.user_id && !toolArgs.user_id && this.recentInboundSession === activeSession && this.recentInboundUserId) {
+        toolArgs.user_id = this.recentInboundUserId;
+      }
+      const res = await this.client.callTool(
+        tool.name,
+        tool.endpoint,
+        tool.http_method,
+        toolArgs,
+        activeSession || '',
+      );
 
       // 针对各工具进行人性化输出格式化
       if (res?.code === 'missing_session') {
-        return `⚠ 缺少会话作用域 (session_id): ${res.warning || '调用方未提供 session'}`;
+        return `⚠ 缺少会话作用域 (session_id)：${res.warning || '调用方未提供 session'}`;
       }
 
       if (tool.name === 'mem_search') {
@@ -475,7 +587,10 @@ export class LivingMemoryWorld implements World {
         }
         const lines = results.map((r: any, i: number) => {
           const scorePct = Math.round((r.score || 0) * 100);
-          return `${i + 1}. [相关度 ${scorePct}%] ${r.content}`;
+          const id = r.id !== undefined && r.id !== null ? `ID: ${r.id} | ` : '';
+          const tag = formatDateTag(r.create_time ?? r.metadata?.create_time);
+          const when = tag ? `${tag} | ` : '';
+          return `${i + 1}. [${id}${when}相关度 ${scorePct}%] ${r.content}`;
         });
         const head = label
           ? `【LivingMemory 记忆检索结果（关键词：${label}）】`
@@ -493,15 +608,23 @@ export class LivingMemoryWorld implements World {
       }
 
       if (tool.name === 'mem_recall') {
-        const query = String(args.query || '').trim();
+        const query = String(input.query || '').trim();
         const results = res.results || [];
-        if (!results.length) {
-          return `未检索到与「${query}」相关的长期记忆。`;
-        }
         const lines = results.map((r: any, i: number) => {
-          return `${i + 1}. [ID: ${r.id}] ${r.content}`;
+          const tag = formatDateTag(r.create_time ?? r.metadata?.create_time);
+          let line = `${i + 1}. [ID: ${r.id}${tag ? ` | ${tag}` : ''}] ${r.content}`;
+          if (r.source_messages?.length) line += '\n保留原文:\n' + r.source_messages.map((m: any) => `[${m.role}] ${m.content}`).join('\n');
+          return line;
         });
-        return `【LivingMemory 记忆召回（关键词：${query}，共 ${results.length} 条）】\n${lines.join('\n')}`;
+        const label = query || (input.target === 'current_speaker' ? '当前说话人的经历' : '当前会话');
+        let text = results.length
+          ? `【LivingMemory 记忆召回（关键词：${label}，共 ${results.length} 条）】\n${lines.join('\n')}`
+          : `未检索到与「${label}」相关的长期记忆。`;
+        if (res.status === 'identity_unavailable') text += '\n⚠ 无法识别当前说话人，请先发送一条包含说话人信息的消息。';
+        if (res.message) text += `\n${res.message}`;
+        if (typeof res.has_more === 'boolean') text += `\n还有更多：${res.has_more ? '是' : '否'}`;
+        if (res.next_cursor) text += `\n续查时将 search_offset 原样设为：${res.next_cursor}`;
+        return text;
       }
 
       if (tool.name === 'mem_evidence') {
@@ -528,6 +651,7 @@ export class LivingMemoryWorld implements World {
       return JSON.stringify(res, null, 2);
     } catch (err: any) {
       const code = err?.code;
+      if (code === 'missing_session') return '⚠ 缺少会话作用域 (session_id)：请先发送一条桌宠或 QQ 消息后再调用记忆工具。';
       if (code === 'unknown_field') {
         return `⚠ 参数错误: 存在未知参数「${err.field}」，允许参数为 ${err.reason || '详见工具描述'}`;
       }
@@ -601,98 +725,9 @@ export class LivingMemoryWorld implements World {
     return lines.join('\n');
   }
 
-  /**
-   * 兜底最小工具三件套
-   */
+  /** 离线/清单待就绪时保留最小读写入口，schema 与正式工具共用本地契约。 */
   private fallbackTools(): ToolDef[] {
-    return [
-      {
-        name: 'mem_search',
-        description: '检索 LivingMemory 长期记忆库与知识图谱。支持多路混合语义召回、实体关系关联以及对话事实匹配。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            query: { type: 'string', description: '检索关键词或查询问题' },
-            queries: {
-              type: 'array',
-              description: '可选多段关键词，最多 4 段；给了 2 段以上时桥端按 RRF 融合多路结果',
-              items: { type: 'string' },
-              maxItems: 4,
-            },
-            limit: { type: 'integer', description: '返回条数，默认 5 条' },
-          },
-          required: [],
-        },
-        tags: ['read'],
-        handler: async (args: Record<string, any>) => {
-          const segments = Array.isArray(args.queries)
-            ? (args.queries as unknown[]).map((q) => String(q ?? '').trim()).filter((q) => q.length > 0).slice(0, 4)
-            : [];
-          const query = String(args.query || '').trim();
-          const label = describeQueryLabel(args);
-          if (!query && !segments.length) return '⚠ 错误：query 与 queries 至少提供一个。';
-          const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
-          try {
-            const results = await this.client.search(query, limit, '', segments);
-            if (!results.length) return `未检索到与「${label}」相关的长期记忆。`;
-            const lines = results.map((r, i) => `${i + 1}. [相关度 ${Math.round((r.score || 0) * 100)}%] ${r.content}`);
-            return `【LivingMemory 记忆检索结果（关键词：${label}）】\n${lines.join('\n')}`;
-          } catch (e: any) {
-            return `⚠ 记忆检索暂时不可用: ${e?.message ?? e}`;
-          }
-        },
-      },
-      {
-        name: 'mem_record',
-        description: '向 LivingMemory 显式沉淀并记录重要事实、偏好、事件或人际关系（轻量直写，自动建图）。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            content: { type: 'string', description: '要记录的记忆事实、重要事件或设定内容' },
-            importance: { type: 'number', description: '重要性程度，0.0 至 1.0 之间，默认 0.6' },
-            topics: { type: 'array', items: { type: 'string' }, description: '主题词列表（1~5 个）' },
-          },
-          required: ['content'],
-        },
-        tags: ['write'],
-        handler: async (args: Record<string, any>) => {
-          const content = String(args.content || '').trim();
-          if (!content) return '⚠ 错误：content 不能为空。';
-          const importance = Math.max(0.1, Math.min(1.0, Number(args.importance) || 0.6));
-          const topics = Array.isArray(args.topics)
-            ? args.topics.map((t: any) => String(t || '').trim()).filter(Boolean).slice(0, 5)
-            : [];
-          try {
-            const memId = await this.client.add(content, importance, topics);
-            return `OK 已成功将该记忆沉淀至 LivingMemory（记录编号 ID: ${memId}）。`;
-          } catch (e: any) {
-            return `⚠ 记忆记录失败: ${e?.message ?? e}`;
-          }
-        },
-      },
-      {
-        name: 'mem_status',
-        description: '自检记忆桥接服务与上游记忆库的连通性、各工具可用性及运行状态。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {},
-        },
-        tags: ['read'],
-        handler: async () => {
-          try {
-            const health = await this.client.health();
-            return this.formatStatus(health);
-          } catch (e: any) {
-            this.lastHealth = null;
-            this.lastError = e?.message ?? String(e);
-            return `⚠ 桥接自检失败：${e?.message ?? e}`;
-          }
-        },
-      },
-    ];
+    return ['mem_search', 'mem_record'].map((name) => this.buildDynamicToolDef(LOCAL_TOOLS[name]));
   }
 
   async start(host: WorldHost): Promise<void> {
@@ -706,6 +741,7 @@ export class LivingMemoryWorld implements World {
     this.healthTimer = setInterval(() => {
       void this.probeHealth();
       void this.syncManifestTools();
+      this.syncRecallCaptureTimers();
     }, 30_000);
     this.healthTimer.unref?.();
 
@@ -736,29 +772,7 @@ export class LivingMemoryWorld implements World {
       });
     }
 
-    // 召回与写入解耦：关掉自动收集时，实时召回仍要独立轮询。
-    const recallOn =
-      this.liveCfg('sessionSeedRecall', true) !== false ||
-      !(this.cfg.autoRecall === false || String(this.cfg.autoRecall ?? '').trim().toLowerCase() === 'off');
-    if (recallOn) {
-      // 召回轮询与写入解耦，且必须明显快于批安静期（quietGapMs=2500ms）：
-      // pushDeferred 只有在该批尚未投递时入队才会落进同一批。
-      // 3 秒轮询与 2.5 秒安静期互相竞争，实测同批率仅 50%；降到 1 秒提高命中。
-      // 不改变用户的 captureIntervalMs 配置。
-      const recallInterval = 1000;
-      this.recallTimer = setInterval(() => {
-        void this.recallTick();
-      }, recallInterval);
-      this.recallTimer.unref?.();
-    }
-
-    if (this.cfg.autoCapture) {
-      const interval = Math.max(10_000, this.cfg.captureIntervalMs || 30_000);
-      this.captureTimer = setInterval(() => {
-        void this.captureIncoming();
-      }, interval);
-      this.captureTimer.unref?.();
-    }
+    this.syncRecallCaptureTimers();
   }
 
   /** 停止：宿主会 await 这个返回值，必须是 Promise */
@@ -766,6 +780,7 @@ export class LivingMemoryWorld implements World {
     if (this.captureTimer) {
       clearInterval(this.captureTimer);
       this.captureTimer = null;
+      this.captureTimerInterval = 0;
     }
     if (this.recallTimer) {
       clearInterval(this.recallTimer);
@@ -779,7 +794,17 @@ export class LivingMemoryWorld implements World {
   }
 
   envPromptVars(): Record<string, string> | null {
-    return {};
+    const guidance = 'QQ 对话可能由 QQ 入站预取提供记忆；开启桌宠自动召回时，本地对话也可能附带【相关记忆】或【长期记忆】候选块。若未出现或证据不足，使用 mem_search 或 mem_recall 主动检索，拿到 id 后用 mem_evidence 核对原文。';
+    try {
+      const liveRaw = this.liveCfg('autoRecall', true) as unknown;
+      const live = liveRaw !== false && String(liveRaw).trim().toLowerCase() !== 'off';
+      const seed = this.liveCfg('sessionSeedRecall', true) !== false;
+      const status = `桌宠本地实时召回${live ? '已开启' : '已关闭'}，会话开场召回${seed ? '已开启' : '已关闭'}。`;
+      return { 'livingmemory.autoRecallNote': status + guidance + (this.memoryMode() === 'pet_only' ? '当前桌宠记忆与 AstrBot 隔离。' : '') };
+    } catch {
+      // 前缀渲染只能读内存；宿主配置暂不可读时也不阻塞会话初始化。
+      return { 'livingmemory.autoRecallNote': guidance };
+    }
   }
 
   webUi(_language?: Language): WorldWebUiDecl {
@@ -835,7 +860,7 @@ export class LivingMemoryWorld implements World {
           description: '进 system 前缀的那一段：检索时机、记录纪律与称谓约定。',
           path: ENV_PROMPT_FILE,
           role: 'envPrompt' as const,
-          vars: [],
+          vars: ['livingmemory.autoRecallNote'],
         },
       ],
       // 桥接状态改由独立「桥接状态」页承载，配置页只留配置项
@@ -843,9 +868,19 @@ export class LivingMemoryWorld implements World {
     };
   }
 
-  /** 桥接状态页的数据源：把 lastHealth 整理成前端可直接渲染的形状。 */
-  private invokePanel(_panel: string, method: string, _args: unknown[]): unknown {
-    if (method !== 'status') {
+  /** 桥接状态页的数据源：把 lastHealth 整理成前端可直接渲染的形状，并提供只读记忆试查/档案预览。 */
+  private async invokePanel(_panel: string, method: string, args: unknown[] = []): Promise<unknown> {
+    if (method === 'search') {
+      return this.previewMemorySearch(args);
+    }
+    if (method === 'profile') {
+      return this.previewMemoryProfile();
+    }
+    if (method === 'refresh') {
+      await this.probeHealth();
+      await this.syncManifestTools();
+      this.syncRecallCaptureTimers();
+    } else if (method !== 'status') {
       throw new Error(`未知的面板方法: ${method}`);
     }
     const h = this.lastHealth;
@@ -854,12 +889,22 @@ export class LivingMemoryWorld implements World {
     const capabilities = capKeys.map((k) => ({
       label: caps[k].label || k,
       enabled: !!caps[k].enabled,
+      reason: String(caps[k].reason || ''),
+      pending: !!caps[k].pending,
     }));
 
     const warnings: Array<{ kind: string; text: string }> = [];
     if (h?.upstream_capability_warning) warnings.push({ kind: '能力', text: h.upstream_capability_warning });
     if (h?.identity_warning) warnings.push({ kind: '身份', text: h.identity_warning });
     if (h?.persona_warning) warnings.push({ kind: '人格', text: h.persona_warning });
+
+    const autoRecallRaw = this.liveCfg('autoRecall', true) as unknown;
+    const autoRecallOn = !(
+      autoRecallRaw === false ||
+      String(autoRecallRaw ?? '').trim().toLowerCase() === 'off'
+    );
+    const sessionSeedRecallOn = this.liveCfg('sessionSeedRecall', true) !== false;
+    const autoCaptureOn = this.liveCfg('autoCapture', true) !== false;
 
     return {
       ok: !!h?.ok,
@@ -871,9 +916,9 @@ export class LivingMemoryWorld implements World {
       upstreamConnected: !!h?.livingmemory_connected,
       usageMode: h?.usage_mode || '',
       usageLabel: h?.usage_mode === 'local' ? '纯桌宠模式' : '接入 AstrBot 模式',
-      shareMode: h?.memory_share_mode || '',
-      shareLabel: h?.memory_share_mode === 'pet_only' ? '桌宠单独记' : '一起记',
-      sessionId: h?.default_session_id || '',
+      shareMode: this.memoryMode(),
+      shareLabel: this.memoryMode() === 'pet_only' ? '桌宠单独记' : '一起记',
+      sessionId: this.resolveActiveToolSession() || '',
       defaultPersona: h?.default_persona_id || '',
       petPersona: h?.pet_persona_id || '',
       capabilities,
@@ -881,7 +926,119 @@ export class LivingMemoryWorld implements World {
       capsDisabled: capabilities.filter((c) => !c.enabled).length,
       warnings,
       toolsCount: this.activeTools.length,
+      toolsList: this.activeTools.map((t) => t.name).filter(Boolean),
+      groupMemoryReadScope: h?.group_memory_read_scope || '',
+      groupMemoryWriteScope: h?.group_memory_write_scope || '',
+      autoReflection: h?.auto_reflection ?? null,
+      missingSessionTotal: Number(h?.missing_session_total ?? h?.stats?.missing_session_total ?? 0),
+      recentInboundSession: this.recentInboundSession || this.lastCapturedInboundSession || '',
+      unavailableTools: this.manifestCatalog
+        .filter((tool) => tool.available === false)
+        .map((tool) => ({ name: tool.name, reason: tool.reason || '不可用' })),
+      recallCursor: this.recallCursor,
+      lastHandledCursor: this.lastHandledCursor,
+      captureCursor: this.lastCursor,
+      recallTickCursor: this.lastRecallTickCursor,
+      pushFailStreak: this.pushFailStreak,
+      quickConfig: {
+        memoryMode: this.memoryMode() === 'pet_only' ? '桌宠单独一份' : '与 AstrBot 共享',
+        sessionSeedRecall: sessionSeedRecallOn,
+        autoRecall: autoRecallOn,
+        autoCapture: autoCaptureOn,
+        recallTopK: Number(this.liveCfg('recallTopK', 3)) || 3,
+        sessionSeedTopK: Number(this.liveCfg('sessionSeedTopK', 20)) || 20,
+        recallMaxChars: Number(this.liveCfg('recallMaxChars', 350)) || 350,
+        sessionSeedMaxChars: Number(this.liveCfg('sessionSeedMaxChars', 400)) || 400,
+        captureMinLength: Number(this.liveCfg('captureMinLength', 6)) || 6,
+      },
     };
+  }
+
+  /** 只读试查当前作用域记忆（WebUI「记忆试查」页签专用，不修改去重窗口或任何状态）。 */
+  private async previewMemorySearch(args: unknown[]): Promise<Record<string, unknown>> {
+    const raw = (Array.isArray(args) ? args[0] : args) as Record<string, unknown> | undefined;
+    const query = String(raw?.query ?? '').trim();
+    const limit = Math.max(1, Math.min(20, Number(raw?.limit) || 8));
+    const sessionId = this.resolveActiveToolSession() || '';
+    const personaId = this.bridgePersona();
+    const memoryMode = this.memoryMode();
+    if (!query) {
+      return { ok: false, error: '请输入检索关键词', sessionId, personaId, memoryMode, memories: [], durationMs: 0 };
+    }
+    if (!sessionId && this.lastHealth?.usage_mode !== 'local') {
+      return {
+        ok: false,
+        error: '缺少会话作用域 (session_id)：请先发送一条桌宠或 QQ 消息，或在配置中指定会话。',
+        sessionId,
+        personaId,
+        memoryMode,
+        memories: [],
+        durationMs: 0,
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      const memories = await this.client.search(query, limit, personaId, undefined, sessionId, memoryMode);
+      return {
+        ok: true,
+        query,
+        sessionId,
+        personaId,
+        memoryMode,
+        durationMs: Date.now() - startedAt,
+        memories: (memories || []).map((m) => ({
+          id: m.id ?? null,
+          content: String(m.content || ''),
+          score: typeof m.score === 'number' ? m.score : 0,
+          sessionId: String(m.session_id || (m.metadata as Record<string, unknown> | undefined)?.session_id || sessionId || ''),
+          personaId: String(m.persona_id || (m.metadata as Record<string, unknown> | undefined)?.persona_id || personaId || ''),
+          createTime: m.create_time ?? (m.metadata as Record<string, unknown> | undefined)?.create_time ?? null,
+        })),
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        sessionId,
+        personaId,
+        memoryMode,
+        durationMs: Date.now() - startedAt,
+        memories: [],
+      };
+    }
+  }
+
+  /** 只读预览开场注入的紧凑档案文本（WebUI「记忆试查」页签专用）。 */
+  private async previewMemoryProfile(): Promise<Record<string, unknown>> {
+    const sessionId = this.resolveActiveToolSession() || '';
+    const personaId = this.bridgePersona();
+    const memoryMode = this.memoryMode();
+    if (!sessionId && this.lastHealth?.usage_mode !== 'local') {
+      return {
+        ok: false,
+        error: '缺少会话作用域 (session_id)：请先产生一次对话或指定会话后再预览档案。',
+        sessionId,
+        personaId,
+        memoryMode,
+        profileText: '',
+        durationMs: 0,
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      const profileText = await this.client.profile(sessionId, personaId, memoryMode);
+      return { ok: true, sessionId, personaId, memoryMode, profileText, durationMs: Date.now() - startedAt };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        sessionId,
+        personaId,
+        memoryMode,
+        profileText: '',
+        durationMs: Date.now() - startedAt,
+      };
+    }
   }
 
   /**
@@ -896,19 +1053,23 @@ export class LivingMemoryWorld implements World {
     try {
       if (!existsSync(this.recallStatePath)) return false;
       const raw = JSON.parse(readFileSync(this.recallStatePath, 'utf8'));
-      // 旧版落盘是永久指纹表（fingerprints），窗口语义变了，视为无效并重新回填
-      if (!Array.isArray(raw?.recent)) return false;
-      // 旧版落盘有 seed/live 两套，合并进单一窗口
+      if (!Array.isArray(raw?.live) && !Array.isArray(raw?.recent)) return false;
       const merged = [
         ...(Array.isArray(raw.live) ? raw.live : []),
+        ...(Array.isArray(raw.recent) ? raw.recent : []),
         ...(Array.isArray(raw.seed) ? raw.seed : []),
       ];
       for (const item of merged) {
-        const text = String(item || '').trim();
-        if (text) this.liveRecall.add(text);
+        const rawKey = typeof item === 'object' && item !== null
+          ? String(item.id !== undefined && item.id !== null ? `id:${item.id}` : item.key || '').trim()
+          : String(item || '').trim();
+        const key = rawKey && !rawKey.startsWith('id:') && !rawKey.startsWith('text:')
+          ? `text:${rawKey}`
+          : rawKey;
+        if (key) this.liveRecall.add(key);
       }
-      if (!merged.length) return false;
-      this.recallCursor = Number(raw?.cursor) || 0;
+      const cursor = Number(raw?.cursor);
+      this.recallCursor = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
       // 实时召回从落盘水位起步，不重扫历史
       if (this.recallCursor > this.lastHandledCursor) {
         this.lastHandledCursor = this.recallCursor;
@@ -971,8 +1132,9 @@ export class LivingMemoryWorld implements World {
         const target = this.liveRecall;
         for (const line of String(event.text || '').split('\n')) {
           if (!line.startsWith('- ')) continue;
+          const detail = line.slice(2).match(/^\[ID:\s*([^|\]]+)/u);
           const body = line.slice(2).replace(/^\[[^\]]*\]\s*/, '').slice(0, 120).trim();
-          if (body) target.add(body);
+          if (body) target.add(detail ? `id:${detail[1].trim()}` : `text:${body}`);
         }
       }
       this.recallCursor = latest;
@@ -992,6 +1154,9 @@ export class LivingMemoryWorld implements World {
   private onHandoffEnded(): void {
     this.sessionSeedDone.clear();
     this.recentInboundSession = '';
+    this.lastCapturedInboundSession = '';
+    this.lastCapturedChannel = '';
+    this.recentInboundUserId = '';
     this.batchBoundaryReason = 'handoff';
     this.recallHydrated = true;
     // 上下文重建后旧的注入内容已不在上下文里，窗口一并清零，
@@ -1012,23 +1177,28 @@ export class LivingMemoryWorld implements World {
    */
   private normalizeRecallConfig(): void {
     const changes: string[] = [];
-    const rawTopK = Number(this.cfg.recallTopK);
+    const setEffective = <K extends keyof LivingMemoryConfig>(key: K, value: LivingMemoryConfig[K]) => {
+      // 宿主配置可能是只读快照。只在宿主仍返回同一旧值时使用迁移值，后续热修改优先。
+      this.recallConfigOverrides.set(key, { source: this.ctx.cfg?.[key], value });
+      this.cfg[key] = value;
+    };
+    const rawTopK = Number(this.liveCfg('recallTopK', 3));
     if (rawTopK === 20) {
-      this.cfg.recallTopK = 3;
+      setEffective('recallTopK', 3);
       changes.push('recallTopK 20→3');
     }
-    const rawMaxChars = Number(this.cfg.recallMaxChars);
+    const rawMaxChars = Number(this.liveCfg('recallMaxChars', 350));
     if (rawMaxChars === 800) {
-      this.cfg.recallMaxChars = 350;
+      setEffective('recallMaxChars', 350);
       changes.push('recallMaxChars 800→350');
     }
-    if (!Number(this.cfg.sessionSeedMaxChars)) {
-      this.cfg.sessionSeedMaxChars = 400;
+    if (!Number(this.liveCfg('sessionSeedMaxChars', 400))) {
+      setEffective('sessionSeedMaxChars', 400);
       changes.push('sessionSeedMaxChars 缺失→400');
     }
-    const seedTopK = Number(this.cfg.sessionSeedTopK);
+    const seedTopK = Number(this.liveCfg('sessionSeedTopK', 20));
     if (!Number.isFinite(seedTopK) || seedTopK <= 0) {
-      this.cfg.sessionSeedTopK = 20;
+      setEffective('sessionSeedTopK', 20);
       changes.push('sessionSeedTopK 缺失→20');
     }
     if (changes.length) {
@@ -1055,14 +1225,13 @@ export class LivingMemoryWorld implements World {
 
     const turns: ChatTurn[] = [];
     for (const e of events) {
-      const observed = this.observeInboundSession(e);
-      if (observed) {
-        this.recentInboundSession = observed;
-      }
+      this.rememberInboundSession(e);
       const turn = eventToTurn(e);
       if (!turn) continue;
       const content = String(turn.content || '').trim();
       if (!content) continue;
+      // 轮询只为用户发言排召回，助手 self 不能把当前群聊改回默认私聊。
+      if (turn.role !== 'user') continue;
       const sessionId = this.resolveSession(turn.umo);
       if (!sessionId) continue;
       turns.push({
@@ -1072,8 +1241,10 @@ export class LivingMemoryWorld implements World {
         timestamp: typeof e.ts === 'number' ? e.ts / 1000 : Date.now() / 1000,
       });
     }
-    if (!turns.length) return;
-    await this.maybeSeedAndSchedule(turns);
+    // 同批末尾若是 QQ 预取消息，本地前序消息也不能把召回块带进该 QQ 批。
+    const currentTurns = turns.filter(turn => turn.session_id === this.recentInboundSession);
+    if (!currentTurns.length) return;
+    await this.maybeSeedAndSchedule(currentTurns);
   }
 
   /**
@@ -1084,36 +1255,38 @@ export class LivingMemoryWorld implements World {
   private async warmupRecall(): Promise<void> {
     const host = this.host as any;
     if (!host?.pushDeferred) return;
+    if (this.liveCfg('sessionSeedRecall', true) === false) return;
     const store = host.store;
     const latest = store?.latestCursor?.() ?? 0;
 
     // query 取最近一段用户对话，热身时没有当前消息
     let texts: string[] = [];
     let warmupSessionId = '';
+    let warmBlock: RecallBlock | null = null;
     if (store?.range && latest > 0) {
       try {
         const from = Math.max(0, latest - 200);
         const events = store.range({ fromCursor: from, toCursor: latest }) ?? [];
-        const warmTurns = events
-          .map((e: any) => eventToTurn(e))
-          .filter((t: ChatTurn | null): t is ChatTurn => !!t);
-        const lastUmo = [...warmTurns].reverse().find((t) => t.umo)?.umo;
-        texts = pickUserTexts(events, lastUmo || '').slice(-2);
-        const allowDefaultFallback = this.lastHealth?.usage_mode === 'local';
-        warmupSessionId = this.resolveSession(lastUmo, { allowDefaultFallback }) || '';
+        const lastInbound = [...events].reverse().find((e: EventEnvelope) => this.observeInboundSession(e));
+        const lastTurn = lastInbound ? eventToTurn(lastInbound) : null;
+        const lastUmo = lastTurn?.umo;
+        const desktop = lastInbound?.type === 'desktop-pet.message' || lastInbound?.type === 'desktop-pet.speech';
+        texts = lastTurn ? pickUserTexts(desktop ? events.filter((e: EventEnvelope) => e.type.startsWith('desktop-pet.')) : events, lastUmo || '').slice(-2) : [];
+        const allowDefaultFallback = desktop || this.lastHealth?.usage_mode === 'local';
+        warmupSessionId = lastTurn ? this.resolveSession(lastUmo, { allowDefaultFallback }) || '' : '';
       } catch {
         texts = [];
       }
     }
     if (texts.length && warmupSessionId) {
-      const built = await this.buildRecallText(
+      const built = await this.buildSeedRecall(
         texts,
-        Math.max(1, Math.min(50, Number(this.liveCfg('sessionSeedTopK', 20)) || 20)),
+        Math.max(1, Math.min(20, Number(this.liveCfg('sessionSeedTopK', 20)) || 20)),
         Math.max(100, Number(this.liveCfg('sessionSeedMaxChars', 400)) || 400),
-        this.liveRecall,
         warmupSessionId,
       );
       if (built) {
+        warmBlock = built;
         this.warmRecallText = built.text;
         this.host?.log?.info?.(
           `预热开场召回文本 ${built.count} 条 ${built.used} 字，已挂 deferred 占位`,
@@ -1130,8 +1303,10 @@ export class LivingMemoryWorld implements World {
         senderKey: 'livingmemory.recall',
         meta: { kind: 'recall', batch: 'warmup', noCapture: true },
         render: async () => {
+          if (this.liveCfg('sessionSeedRecall', true) === false) return null;
           if (!warmupSessionId) return null;
-          if (!this.recentInboundSession && this.lastHealth?.usage_mode !== 'local' && store?.range) {
+          if (this.sessionSeedDone.has(warmupSessionId)) return null;
+          if (store?.range) {
             try {
               const curLatest = store.latestCursor?.() ?? 0;
               if (curLatest > this.lastRecallTickCursor) {
@@ -1174,7 +1349,9 @@ export class LivingMemoryWorld implements World {
           }
           const text = this.warmRecallText;
           this.warmRecallText = '';
+          for (const key of warmBlock?.fingerprints || []) this.liveRecall.add(key);
           this.sessionSeedDone.add(warmupSessionId);
+          this.persistRecallCursor();
           this.host?.log?.info?.(
             `预热召回渲染：直接投出缓存 ${text.length} 字（不等检索）`,
           );
@@ -1191,9 +1368,41 @@ export class LivingMemoryWorld implements World {
     fallback: LivingMemoryConfig[K],
   ): LivingMemoryConfig[K] {
     const live = (this.ctx as { cfg?: Partial<LivingMemoryConfig> })?.cfg?.[key];
+    const override = this.recallConfigOverrides.get(key);
+    if (override) {
+      if (Object.is(live, override.source)) return override.value as LivingMemoryConfig[K];
+      this.recallConfigOverrides.delete(key);
+    }
     if (live !== undefined && live !== null) return live;
     const snap = this.cfg?.[key];
     return snap !== undefined && snap !== null ? snap : fallback;
+  }
+
+  /** 面板配置可热切换：按有效配置启停召回与捕获定时器。 */
+  private syncRecallCaptureTimers(): void {
+    if (!this.host) return;
+    const recallOn = this.liveCfg('sessionSeedRecall', true) !== false ||
+      !(this.liveCfg('autoRecall', true) === false || String(this.liveCfg('autoRecall', true) ?? '').trim().toLowerCase() === 'off');
+    if (recallOn && !this.recallTimer) {
+      this.recallTimer = setInterval(() => void this.recallTick(), 1000);
+      this.recallTimer.unref?.();
+    } else if (!recallOn && this.recallTimer) {
+      clearInterval(this.recallTimer);
+      this.recallTimer = null;
+    }
+
+    const captureOn = this.liveCfg('autoCapture', true) !== false;
+    const captureInterval = Math.max(10_000, Number(this.liveCfg('captureIntervalMs', 30_000)) || 30_000);
+    if (captureOn && (!this.captureTimer || this.captureTimerInterval !== captureInterval)) {
+      if (this.captureTimer) clearInterval(this.captureTimer);
+      this.captureTimer = setInterval(() => void this.captureIncoming(), captureInterval);
+      this.captureTimerInterval = captureInterval;
+      this.captureTimer.unref?.();
+    } else if (!captureOn && this.captureTimer) {
+      clearInterval(this.captureTimer);
+      this.captureTimer = null;
+      this.captureTimerInterval = 0;
+    }
   }
 
   /** 按面板当前值校准去重窗口；容量变化时裁剪已有条目。 */
@@ -1274,6 +1483,7 @@ export class LivingMemoryWorld implements World {
     epoch?: number,
   ): Promise<{ text: string } | null> {
     if (!sessionId) return null;
+    this.refreshActiveInbound();
     if (epoch !== undefined && epoch !== this.liveRecallEpoch) {
       this.host?.log?.debug?.(
         `实时召回跳过(同轮多排)：丢弃会话 ${sessionId}，保留 ${this.recentInboundSession || 'null'}`,
@@ -1295,9 +1505,11 @@ export class LivingMemoryWorld implements World {
       this.batchBoundaryReason = 'none';
     }
     // 首轮用开场口径（宽），之后用实时口径（窄）；两条预算各算各的
-    const isFirst = !this.sessionSeedDone.has(sessionId);
+    const isFirst = this.liveCfg('sessionSeedRecall', true) !== false && !this.sessionSeedDone.has(sessionId);
+    const liveRaw = this.liveCfg('autoRecall', true) as unknown;
+    if (!isFirst && (liveRaw === false || String(liveRaw).trim().toLowerCase() === 'off')) return null;
     const effectiveTopK = isFirst
-      ? Math.max(1, Math.min(50, Number(this.liveCfg('sessionSeedTopK', 20)) || 20))
+      ? Math.max(1, Math.min(20, Number(this.liveCfg('sessionSeedTopK', 20)) || 20))
       : topK;
     const effectiveBudget = isFirst
       ? Math.max(100, Number(this.liveCfg('sessionSeedMaxChars', 400)) || 400)
@@ -1310,13 +1522,20 @@ export class LivingMemoryWorld implements World {
         timer.unref?.();
       });
       const built = await Promise.race([
-        this.buildLiveRecall(effectiveTopK, userTexts, effectiveBudget, sessionId),
+        this.buildLiveRecall(effectiveTopK, userTexts, effectiveBudget, sessionId, isFirst),
         guard,
       ]);
       if (!built) {
         this.host?.log?.info?.('实时召回渲染完成：无可投内容（返回 null）');
         return null;
       }
+      // 检索期间可能发生会话切换；未投出的结果不能污染去重窗口与落盘状态。
+      this.refreshActiveInbound();
+      if ((epoch !== undefined && epoch !== this.liveRecallEpoch) ||
+          (this.recentInboundSession && this.recentInboundSession !== sessionId)) return null;
+      for (const key of built.fingerprints) this.liveRecall.add(key);
+      this.sessionSeedDone.add(sessionId);
+      this.persistRecallCursor();
       this.host?.log?.info?.(
         `实时召回渲染完成：count=${built.count} chars=${built.used}（随批投递）`,
       );
@@ -1337,7 +1556,8 @@ export class LivingMemoryWorld implements World {
     userTexts: string[],
     budgetChars: number,
     sessionId: string,
-  ): Promise<{ text: string; count: number; used: number } | null> {
+    withProfile = false,
+  ): Promise<RecallBlock | null> {
     if (!userTexts.length) return null;
     if (!this.lastHealth) {
       if (!this.recallWaitLogged) {
@@ -1349,14 +1569,27 @@ export class LivingMemoryWorld implements World {
     const latest = (this.host as any)?.store?.latestCursor?.() ?? 0;
     if (latest > this.lastHandledCursor) this.lastHandledCursor = latest;
 
-    const built = await this.buildRecallText(userTexts, topK, budgetChars, this.liveRecall, sessionId);
-    if (built) this.sessionSeedDone.add(sessionId);
-    return built;
+    return withProfile
+      ? this.buildSeedRecall(userTexts, topK, budgetChars, sessionId)
+      : this.buildRecallText(userTexts, topK, budgetChars, this.liveRecall, sessionId);
   }
 
-  /** 该段记忆是否已投过（单一窗口）。 */
-  private alreadyDelivered(preview: string): boolean {
-    return this.liveRecall.has(preview);
+  /** 开场并行读取紧凑档案；老桥未开放档案时仍正常投递已有记忆。 */
+  private async buildSeedRecall(userTexts: string[], limit: number, budget: number, sessionId: string): Promise<RecallBlock | null> {
+    return this.buildRecallText(userTexts, limit, budget, this.liveRecall, sessionId, this.readSeedProfile(sessionId));
+  }
+
+  private async readSeedProfile(sessionId: string): Promise<string> {
+    if (!this.lastHealth || typeof this.client.profile !== 'function') return '';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.client.profile(sessionId, this.bridgePersona(), this.memoryMode()).catch(() => ''),
+        new Promise<string>((resolve) => { timer = setTimeout(() => resolve(''), 800); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /** 检索、去重、格式化；无可用内容时返回 null。 */
@@ -1366,19 +1599,16 @@ export class LivingMemoryWorld implements World {
     budgetChars: number,
     target: RecentRecallWindow,
     sessionId: string,
-  ): Promise<{ text: string; count: number; used: number; fingerprints: string[] } | null> {
+    profileText: Promise<string> = Promise.resolve(''),
+  ): Promise<RecallBlock | null> {
+    if (!this.lastHealth) return null;
     const header =
       '【长期记忆】以下是你和对方过去真实发生过的事，相关时自然用上，' +
       '不要向对方复述「我查到」「记忆里说」，就当自己记得：\n';
-    const budget = budgetChars - header.length;
     const query = userTexts.slice(-2).join(' ').slice(0, 300);
 
     const searchStart = Date.now();
-    let memories: Array<{
-      id?: number | null;
-      content?: string;
-      metadata?: Record<string, unknown>;
-    }> = [];
+    let memories: MemorySearchResult[] = [];
     try {
       memories = (await this.client.search(query, limit, this.bridgePersona(), undefined, sessionId, this.memoryMode())) || [];
       const elapsed = Date.now() - searchStart;
@@ -1389,9 +1619,13 @@ export class LivingMemoryWorld implements World {
       this.host?.log?.warn?.('自动召回检索失败，本批不注入记忆', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return null;
     }
-    if (!memories.length) return null;
+    const profile = await profileText;
+    // 有搜索命中时只用三分之一预算放档案，给可深读的记忆 ID 留出位置。
+    const profileBudget = Math.min(500, memories.length ? Math.floor(budgetChars / 3) : budgetChars);
+    const prefix = profile && profileBudget > 8 ? `用户档案：\n${profile.slice(0, profileBudget - 7)}\n` : '';
+    const budget = budgetChars - prefix.length - header.length;
+    if (!memories.length && !prefix) return null;
 
     const lines: string[] = [];
     const fresh: string[] = [];
@@ -1399,25 +1633,27 @@ export class LivingMemoryWorld implements World {
     for (const memory of memories.slice(0, limit)) {
       const raw = String(memory.content || '').replace(/\s+/g, ' ').trim();
       if (!raw) continue;
-      // 指纹取「截断后实际写进上下文」的那段正文，与从事件流恢复时的口径一致
+      // 有 ID 时用稳定 ID 去重；正文前缀仅用于兼容旧桥与旧落盘。
       const preview = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
-      if (this.alreadyDelivered(preview)) continue;
+      const memoryKey = memory.id !== undefined && memory.id !== null ? `id:${memory.id}` : `text:${preview}`;
+      if (target.has(memoryKey) || target.has(`text:${preview}`)) continue;
 
-      // 桥端只保证 id/content/score/metadata，时间统一取 metadata.create_time
-      const tag = formatDateTag((memory.metadata as any)?.create_time);
-      const head = tag ? `[${tag}] ` : '';
+      // 桥端只保证 id/content/score/metadata；兼容顶层或 metadata 的 create_time。
+      const tag = formatDateTag(memory.create_time ?? (memory.metadata as any)?.create_time);
+      const head = memory.id !== undefined && memory.id !== null
+        ? `[ID: ${memory.id}${tag ? ` | ${tag}` : ''}] `
+        : tag ? `[${tag}] ` : '';
       const room = budget - used - 3 - head.length;
       if (room < 20) break;
       const part = raw.length > room ? `${raw.slice(0, room - 1)}…` : raw;
       lines.push(`- ${head}${part}`);
-      fresh.push(preview);
+      fresh.push(memoryKey);
       // 时间标签也占额度，漏算就会让整条超出上限
       used += head.length + part.length + 3;
     }
-    if (!lines.length) return null;
-
-    for (const fp of fresh) target.add(fp);
-    return { text: header + lines.join('\n'), count: fresh.length, used, fingerprints: fresh };
+    if (!lines.length && !prefix) return null;
+    const text = prefix + (lines.length ? header + lines.join('\n') : '');
+    return { text, count: fresh.length, used: text.length, fingerprints: fresh };
   }
 
   /** 记录当前水位并落盘。 */
@@ -1428,6 +1664,7 @@ export class LivingMemoryWorld implements World {
   }
 
   private async captureIncoming(): Promise<number> {
+    if (this.liveCfg('autoCapture', true) === false) return 0;
     if (!this.lastHealth) {
       if (!this.captureWaitLogged) {
         this.captureWaitLogged = true;
@@ -1452,22 +1689,32 @@ export class LivingMemoryWorld implements World {
 
     const buckets = new Map<string, ChatTurn[]>();
     for (const e of events) {
-      const observed = this.observeInboundSession(e);
+      const observed = this.rememberInboundSession(e);
       if (observed) {
         this.lastCapturedInboundSession = observed;
+        this.lastCapturedChannel = e.type === 'desktop-pet.message' || e.type === 'desktop-pet.speech' ? 'desktop' : 'qq';
       }
       const turn = eventToTurn(e);
       if (!turn) continue;
+      const meta = (e.meta || {}) as Record<string, unknown>;
+      const localSelf = e.type === 'desktop-pet.self' &&
+        ['desktop', 'desktop-pet', 'local'].includes(String((e as any).channel || meta.channel || ''));
       if (
         e.type === 'desktop-pet.self' &&
+        !turn.umo && !localSelf &&
+        this.lastCapturedChannel !== 'desktop' &&
         (this.lastCapturedInboundSession.includes('GroupMessage') ||
           this.lastCapturedInboundSession === 'group:unknown')
       ) {
         continue;
       }
       const content = turn.content.trim();
-      if (!content || content.length < (this.cfg.captureMinLength || 2)) continue;
-      const sessionId = this.resolveSession(turn.umo);
+      if (!content || content.length < Number(this.liveCfg('captureMinLength', 6))) continue;
+      const sessionId = turn.umo || localSelf
+        ? this.resolveSession(turn.umo)
+        : e.type === 'desktop-pet.self' && this.lastCapturedChannel === 'desktop'
+          ? this.lastCapturedInboundSession || this.resolveSession(undefined)
+          : this.resolveSession(undefined);
       if (!sessionId) continue;
       const list = buckets.get(sessionId) ?? [];
       list.push({

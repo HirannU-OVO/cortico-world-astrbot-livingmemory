@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 
 const { LivingMemoryWorld } = await import('../src/index.ts');
 
-function makeWorld(cfgOverrides = {}) {
+globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, livingmemory_connected: false }));
+
+async function makeWorld(cfgOverrides = {}) {
   const world = new LivingMemoryWorld({
     cfg: {
       enabled: true,
@@ -16,6 +18,7 @@ function makeWorld(cfgOverrides = {}) {
     },
     timezone: 'Asia/Shanghai',
   });
+  await world.probeHealth();
   world.lastHealth = {
     ok: true,
     livingmemory_connected: true,
@@ -34,7 +37,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 1. umo 优先于旧显式 sessionId；非法 umo 返回 null，不回落到显式或默认私聊会话
 {
-  const world = makeWorld({ sessionId: '测试人格:FriendMessage:100000001' });
+  const world = await makeWorld({ sessionId: '测试人格:FriendMessage:100000001' });
   assert.equal(
     world.resolveSession('aiocqhttp:GroupMessage:123456789'),
     '测试人格:GroupMessage:123456789',
@@ -55,7 +58,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 2. warmupRecall 在非纯桌宠模式下，历史仅含 pet-brain/无 umo 事件时不得回落默认私聊并注入群聊
 {
-  const world = makeWorld();
+  const world = await makeWorld();
   let searched = 0;
   world.client = {
     search: async () => {
@@ -93,7 +96,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 3. warmupRecall 即使有历史私聊文本，若首条待投批是 pet-brain 或群聊，render 必须丢弃
 {
-  const world = makeWorld();
+  const world = await makeWorld();
   world.client = {
     search: async () => [
       { id: 1, content: '私聊记忆内容', metadata: { create_time: Date.now() / 1000 } },
@@ -141,7 +144,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 4. 群聊上下文中的 desktop-pet.self (pet_say) 不得归属到默认私聊会话
 {
-  const world = makeWorld();
+  const world = await makeWorld();
   const pushed = [];
   world.client = {
     pushChat: async (turns, sid) => {
@@ -200,7 +203,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 5. maybeSeedAndSchedule 同批多会话时，query 只取目标会话的 userTexts
 {
-  const world = makeWorld();
+  const world = await makeWorld();
   let scheduledTexts = null;
   world.scheduleLiveRecall = (userTexts) => {
     scheduledTexts = userTexts;
@@ -215,7 +218,7 @@ function makeWorld(cfgOverrides = {}) {
 
 // 6. 工具缺少 session_id 时，mem_search / mem_recall / mem_evidence 一致返回 missing_session 提示
 {
-  const world = makeWorld();
+  const world = await makeWorld();
   world.client.callTool = async () => ({
     ok: true,
     count: 0,

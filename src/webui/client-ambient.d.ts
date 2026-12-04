@@ -17,6 +17,7 @@ declare module 'cortico/web/shared/client-panel.ts' {
     readonly root: HTMLElement;
     readonly signal: AbortSignal;
     invoke<T = unknown>(method: string, args?: unknown[]): Promise<T>;
+    setConfig(groupId: string, values: Record<string, unknown>): Promise<string>;
     ui: WebUiKit;
   }
 

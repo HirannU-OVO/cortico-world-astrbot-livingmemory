@@ -23,7 +23,7 @@ export interface LivingMemoryConfig {
   autoRecall: boolean;
   /** 单轮实时召回的检索上限（条数） */
   recallTopK: number;
-  /** 会话开场单独带一批长期记忆：每次会话建立都重新带，不与实时召回共用去重账 */
+  /** 会话开场带宽口径记忆与紧凑用户档案，和实时召回共用稳定 ID 去重窗口 */
   sessionSeedRecall: boolean;
   /** 会话开场那批的检索上限（条数） */
   sessionSeedTopK: number;
@@ -180,6 +180,17 @@ export function buildStatusGroups(
     ? (allCapsOk ? `${capKeys.length} 项全部就绪` : `${disabledCaps.length} 项降级`)
     : '无能力数据';
 
+  const readScope = String(health.group_memory_read_scope || '').trim().toLowerCase();
+  const groupReadLabel = readScope === 'off'
+    ? '关闭'
+    : readScope === 'allowlist'
+      ? '白名单'
+      : readScope === 'all'
+        ? '开启'
+        : health.group_memory_read_enabled === false ? '关闭' : '开启';
+  const writeScope = String(health.group_memory_write_scope || '').trim().toLowerCase();
+  const groupWriteLabel = ({ all: '开启', allowlist: '白名单', off: '关闭' } as Record<string, string>)[writeScope] || '未上报';
+
   const groups: ConfigGroup[] = [
     {
       id: 'livingmemory-status',
@@ -197,7 +208,7 @@ export function buildStatusGroups(
       schema: {
         type: 'object',
         title: '运行模式',
-        description: `${usageLabel}；记忆共享：${shareLabel}；群聊记忆：${health.group_memory_read_enabled === false ? '关闭' : '开启'}。`,
+        description: `${usageLabel}；记忆共享：${shareLabel}；群聊记忆读取：${groupReadLabel}；群聊记忆写入：${groupWriteLabel}。`,
         properties: {},
       },
     },
@@ -290,8 +301,8 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           type: 'boolean',
           title: '会话开场带一批长期记忆',
           description:
-            '每开一次会话，先带出一批宽口径的旧事当背景。这批不受实时召回的去重影响，每次会话都会重新带。',
-          'x-hot': false,
+            '开场按较宽范围检索旧事并读取紧凑用户档案；和实时召回共用去重窗口，交接后重新带出。改动后点「桥接状态 → 刷新」生效，或等候最多 30 秒。',
+          'x-hot': true,
         },
         'worlds.livingmemory.sessionSeedTopK': {
           type: 'integer',
@@ -300,15 +311,15 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           minimum: 1,
           maximum: 20,
           'x-suffix': '条',
-          'x-hot': false,
+          'x-hot': true,
         },
         'worlds.livingmemory.autoRecall': {
           type: 'boolean',
           title: '实时带出相关记忆',
           description:
             '开启后每轮对话都检索相关旧事。同一段内容只投一次，不会重复堆叠。' +
-            '关掉只影响实时召回，不影响上面的开场批次。',
-          'x-hot': false,
+            '关掉只影响实时召回，不影响开场批次或 QQ 入站预取。改动后点「桥接状态 → 刷新」生效，或等候最多 30 秒。',
+          'x-hot': true,
         },
         'worlds.livingmemory.recallTopK': {
           type: 'integer',
@@ -317,7 +328,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           minimum: 1,
           maximum: 20,
           'x-suffix': '条',
-          'x-hot': false,
+          'x-hot': true,
         },
         'worlds.livingmemory.recallMaxChars': {
           type: 'integer',
@@ -326,7 +337,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           minimum: 100,
           maximum: 4000,
           'x-suffix': '字',
-          'x-hot': false,
+          'x-hot': true,
         },
         'worlds.livingmemory.recallWindowCapacity': {
           type: 'integer',
@@ -353,11 +364,11 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
         'worlds.livingmemory.sessionSeedMaxChars': {
           type: 'integer',
           title: '开场每批最多多少字',
-          description: '会话开场那批的文字总长上限，单独计算，与实时批互不影响。',
+          description: '开场档案与记忆合计的文字总长上限，单独计算，与实时批互不影响。',
           minimum: 100,
           maximum: 4000,
           'x-suffix': '字',
-          'x-hot': false,
+          'x-hot': true,
         },
       },
     },
@@ -373,8 +384,8 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
         'worlds.livingmemory.autoCapture': {
           type: 'boolean',
           title: '自动收集桌宠对话',
-          description: '开启后，桌宠的日常聊天会定期送去 AstrBot 整理成记忆',
-          'x-hot': false,
+          description: '开启后定期把桌宠聊天送去整理成记忆。改动后点「桥接状态 → 刷新」生效，或等候最多 30 秒。',
+          'x-hot': true,
         },
         'worlds.livingmemory.captureMinLength': {
           type: 'integer',
@@ -383,7 +394,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           minimum: 0,
           maximum: 100,
           'x-suffix': '字',
-          'x-hot': false,
+          'x-hot': true,
         },
       },
     },
@@ -393,8 +404,8 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
     owner: 'world:livingmemory',
     schema: {
       type: 'object',
-      title: '高级（改完需重载扩展）',
-      description: '连接地址、同步频率、超时、会话归属；平时不用动。',
+      title: '高级',
+      description: '连接地址、token 与超时改完需重载扩展；其他项按说明生效。平时不用动。',
       properties: {
         'worlds.livingmemory.bridgeUrl': {
           type: 'string',
@@ -418,7 +429,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           minimum: 10000,
           maximum: 600000,
           'x-suffix': 'ms',
-          'x-hot': false,
+          'x-hot': true,
         },
         'worlds.livingmemory.timeoutMs': {
           type: 'integer',
@@ -433,7 +444,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           type: 'string',
           title: '（高级）按哪个人格检索',
           description: '桥端按人格隔离记忆时用；留空就跟随桥端默认人格，平时不用填',
-          'x-hot': false,
+          'x-hot': true,
         },
       },
     },
@@ -450,7 +461,7 @@ export const LIVINGMEMORY_CONFIG_GROUPS: ConfigGroup[] = [
           type: 'string',
           title: '旧配置兼容：会话',
           description: '一般不用改，留空表示自动；清空并保存即可恢复自动。影响：桌宠/AstrBot 两边。',
-          'x-hot': false,
+          'x-hot': true,
         },
       },
     },

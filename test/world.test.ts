@@ -3,8 +3,14 @@
  */
 
 import { LivingMemoryWorld } from '../src/index.ts';
+import assert from 'node:assert/strict';
 import { LIVINGMEMORY_DEFAULTS } from '../src/config.ts';
 import type { ManifestResponse } from '../src/client.ts';
+
+globalThis.fetch = async () => new Response(JSON.stringify({
+  ok: true, livingmemory_connected: true, usage_mode: 'qq',
+  default_session_id: '测试人格:FriendMessage:10000', default_persona_id: '测试人格',
+}));
 
 // 模拟 WorldHost
 const mockHost: any = {
@@ -32,9 +38,8 @@ async function run() {
   // 1. 验证启动前兜底工具
   const initTools = world.tools();
   console.log('1. 初始/离线兜底工具集:', initTools.map((t) => t.name).join(', '));
-  if (initTools.length !== 3) {
-    throw new Error(`Expected 3 fallback tools, got ${initTools.length}`);
-  }
+  // 诊断入口移至 WebUI 后，核对完整名称比只数工具更严格。
+  assert.deepEqual(initTools.map((t) => t.name), ['mem_search', 'mem_record']);
 
   // 2. 模拟 Manifest 返回完整可用工具面
   const mockManifest: ManifestResponse = {
@@ -109,9 +114,7 @@ async function run() {
   const dynamicTools = world.tools();
   const toolNames = dynamicTools.map((t) => t.name);
   console.log('2. 同步 Manifest 后动态工具集:', toolNames.join(', '));
-  if (dynamicTools.length !== 5) {
-    throw new Error(`Expected 5 dynamic tools, got ${dynamicTools.length}`);
-  }
+  assert.deepEqual(toolNames, ['mem_search', 'mem_record', 'mem_memorize', 'mem_recall']);
   if (!toolNames.includes('mem_memorize') || !toolNames.includes('mem_recall')) {
     throw new Error('Expected mem_memorize and mem_recall in dynamic tools');
   }
@@ -172,9 +175,7 @@ async function run() {
   const updatedTools = world.tools();
   const updatedNames = updatedTools.map((t) => t.name);
   console.log('6. 热更新后工具集 (rev_test_002):', updatedNames.join(', '));
-  if (!updatedNames.includes('mem_forget') || updatedTools.length !== 6) {
-    throw new Error('Hot reload failed to register mem_forget');
-  }
+  assert.deepEqual(updatedNames, ['mem_search', 'mem_record', 'mem_memorize', 'mem_recall', 'mem_forget']);
 
   await world.stop();
   console.log('✓ All World extension tests passed successfully!');

@@ -50,4 +50,18 @@ await client.search('再测一次', 3, '测试人格');
 assert.equal(calls.length, 1, '后续只发一次');
 assert.equal(calls[0].persona_id, undefined, '后续不再带 persona_id');
 
+// 动态与离线兜底工具统一经 callTool，必须保留相同的旧桥兼容行为。
+const dynamic = new LivingMemoryClient({ bridgeUrl: 'http://127.0.0.1:6198', authToken: '', timeoutMs: 1000, sessionId: '' });
+calls.length = 0;
+const dynamicOut = await dynamic.callTool('mem_search', '/api/memory/search', 'POST', { query: '主动工具', persona_id: '测试人格' }, '测试人格:FriendMessage:10000');
+assert.equal(dynamicOut.memories.length, 1);
+assert.equal(calls.length, 2);
+assert.equal(calls[0].persona_id, '测试人格');
+assert.equal(calls[1].persona_id, undefined);
+assert.equal(calls[1].session_id, '测试人格:FriendMessage:10000');
+calls.length = 0;
+await dynamic.callTool('mem_search', '/api/memory/search', 'POST', { query: '再次调用', persona_id: '测试人格' }, '测试人格:FriendMessage:10000');
+assert.equal(calls.length, 1);
+assert.equal(calls[0].persona_id, undefined);
+
 console.log('✓ 桥兼容用例通过：老桥拒收 persona_id 时自动降级，检索不受影响');

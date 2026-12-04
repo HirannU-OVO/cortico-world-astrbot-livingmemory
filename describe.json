@@ -1,26 +1,31 @@
 {
+  "version": "0.3.0",
   "tools": [
     {
       "name": "mem_search",
-      "description": "检索 LivingMemory 长期记忆库与知识图谱。支持多路混合语义召回、实体关系关联以及对话事实匹配。",
+      "description": "检索 LivingMemory 长期记忆库与知识图谱。支持多路混合语义召回、实体关系关联以及对话事实匹配。 返回记忆 id 与创建时间，需核对原文时用 id 调 mem_evidence。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "query": {
             "type": "string",
             "description": "检索关键词或查询问题"
           },
-          "limit": {
-            "type": "number",
-            "description": "返回条数，默认 5 条"
-          },
           "queries": {
             "type": "array",
-            "description": "可选多段关键词，最多 4 段。话题横跨几个词（如「钓鱼」+「周末」）时用它，比单段更准。",
+            "description": "可选：多段检索词（最多 4 段）。不传时行为与单段 query 完全一致；传了则由桥端逐段检索并按 RRF 融合。",
             "items": {
               "type": "string"
             },
             "maxItems": 4
+          },
+          "limit": {
+            "type": "integer",
+            "description": "返回条数，默认 5 条",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 20
           }
         },
         "required": []
@@ -35,9 +40,10 @@
     },
     {
       "name": "mem_record",
-      "description": "向 LivingMemory 显式沉淀并记录重要事实、偏好、事件或人际关系。",
+      "description": "轻量直写记忆的降级备选。常规事实、偏好与约定优先用 mem_memorize 做结构化加工。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "content": {
             "type": "string",
@@ -45,14 +51,17 @@
           },
           "importance": {
             "type": "number",
-            "description": "重要性程度，0.0 至 1.0 之间，默认 0.6"
+            "description": "重要性程度，0.0 至 1.0 之间，默认 0.6",
+            "default": 0.6,
+            "minimum": 0,
+            "maximum": 1
           },
           "topics": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "可选的话题分类标签，1~4 个短词（如「摄影」「早起」）。会在 LivingMemory 知识图谱中建边，方便以后按话题聚合自动调取。"
+            "description": "可选：这条记忆的主题词（1~5 个）"
           }
         },
         "required": [
@@ -72,6 +81,7 @@
       "description": "结构化沉淀深度长期记忆。当用户明确要求记住某事，或出现长期偏好、约定、关键事实时使用。经过记忆引擎深度处理器分析。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "content": {
             "type": "string",
@@ -107,13 +117,27 @@
             "type": "number",
             "description": "重要性程度，0.0 至 1.0 之间，默认 0.7",
             "default": 0.7,
-            "minimum": 0.0,
-            "maximum": 1.0
+            "minimum": 0,
+            "maximum": 1
           },
           "reason": {
             "type": "string",
             "description": "可选：需要记住这条信息的简要理由",
             "default": ""
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public",
+              "private"
+            ],
+            "default": "public",
+            "description": "public：用户已知或分享的信息；private：助手自身的私人经历"
+          },
+          "disclosed": {
+            "type": "boolean",
+            "default": true,
+            "description": "用户是否已知晓此记忆，仅 private 时有效"
           }
         },
         "required": [
@@ -130,13 +154,14 @@
     },
     {
       "name": "mem_recall",
-      "description": "精准召回长期记忆。当当前上下文不足或需要回忆历史偏好、约定时，使用简练专注的关键词检索。",
+      "description": "精准召回长期记忆。conversation 按主题检索；current_speaker 可空 query 浏览当前人的经历，支持时间筛选、排除已读 ID 和翻页；用返回 ID 调 mem_evidence 深读。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "query": {
             "type": "string",
-            "description": "简练专注的回忆关键词"
+            "description": "conversation 时必填关键词；current_speaker 时可留空按经历时间浏览"
           },
           "limit": {
             "type": "integer",
@@ -160,17 +185,38 @@
             "default": "conversation"
           },
           "start_time": {
-            "type": "number",
-            "description": "可选：检索时间范围起始时间戳"
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "事件来源时间的 ISO 日期/时间；兼容 Unix 秒时间戳"
           },
           "end_time": {
-            "type": "number",
-            "description": "可选：检索时间范围结束时间戳"
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "事件来源时间的 ISO 日期/时间；兼容 Unix 秒时间戳"
+          },
+          "exclude_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "排除已看过的记忆 ID"
+          },
+          "search_offset": {
+            "type": "string",
+            "default": "",
+            "description": "current_speaker 续查：原样传回上一页 next_cursor"
+          },
+          "cursor": {
+            "type": "string",
+            "default": "",
+            "description": "兼容 search_offset 的翻页游标"
           }
         },
-        "required": [
-          "query"
-        ]
+        "required": []
       },
       "tags": [
         "read"
@@ -185,6 +231,7 @@
       "description": "按记忆编号 (memory_id) 深读记忆证据与有效事实。支持 cursor 分页续读。仅在 Beta 回忆特性开启时可用。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "memory_id": {
             "type": "integer",
@@ -218,6 +265,7 @@
       "description": "归档并软删除过时、错误或敏感的长期记忆。仅限管理员权限，且仅支持软删除（归档），数据库中仍可由管理员恢复。",
       "parameters": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "memory_ids": {
             "type": "array",
@@ -243,21 +291,6 @@
         "zh": "归档软删除记忆",
         "en": "Archive and soft-delete memories."
       }
-    },
-    {
-      "name": "mem_status",
-      "description": "检查与测试当前 LivingMemory 桥接服务的连通状态、会话与人格配置。在排查记忆同步或测试连通性时调用。",
-      "parameters": {
-        "type": "object",
-        "properties": {}
-      },
-      "tags": [
-        "read"
-      ],
-      "summary": {
-        "zh": "诊断记忆桥接连通状态",
-        "en": "Diagnose LivingMemory bridge status."
-      }
     }
   ],
   "prompts": [
@@ -265,7 +298,7 @@
       "key": "worlds.livingmemory.envPrompt",
       "title": "LivingMemory · 环境提示词",
       "role": "envPrompt",
-      "content": "你带有一套长期记忆：由本机 LivingMemory 维护的记忆库与知识图谱（人物、话题、事实三类节点，人物与话题之间有关系边）。\n\n## 自动带出的记忆\n\n每轮对话前，系统会自动检索与你当前话题相关的旧事，附在这条消息的事件帧里。\n它和下面这些工具查到的内容是同一份记忆库，区别只是「自动送到你眼前」和「你主动去查」。\n\n- 自动带出的内容**当背景用**，相关就自然接上，不相关就忽略。\n- **不要向对方复述「我检索到」「记忆里说」「根据记忆」**，就当自己本来记得。\n- 每条记忆前面方括号里是**发生时间**，标「以前」的是超过一周的旧事；\n  时效以对方当前说法为准，不要拿旧状态当现在。\n- 自动带出的只是**候选**：内容不够或需要核对细节时，用 `mem_recall` 再深查。\n\n## 检索工具\n- `mem_search`：综合语义检索与知识图谱关联。想回忆以前的事、某个人的综合背景或全局话题（如「钓鱼」「工作」「重要偏好」）时使用，`query` 写具体话题词。\n  话题横跨几个词时，可以改用 `queries` 给最多 4 段关键词（例如「钓鱼」+「周末」），多段会被融合成一次检索；只给一段时和不写 `queries` 没有区别。\n- `mem_recall`：专注精准召回。当当前上下文不足或需要精准核对历史约定、细节偏好时使用，输入简练专注的关键词；亦可使用 `target=\"current_speaker\"` 召回当前说话人的历史偏好。\n- `mem_evidence`：深读证据。如果从检索结果中拿到了 `id` (即 memory_id)，且需要查看其结构化有效事实或原始消息全文证据，使用 `mem_evidence` 深入读取，支持续读游标。\n- 检索不到就直说想不起来，**不要编造回忆**。检索到的内容是事实依据；与当前对话冲突时以最新说法为准。\n\n## 记录与沉淀\n两条写入通道严格区分，不可混淆：\n- `mem_record`（快速轻量直写）：\n  - 当提到日常设定、一般偏好、重要事件时快速沉淀。\n  - 传入 `content` 并提供 1~5 个主题词 `topics`（如「钓鱼」「生日」），会自动进行图谱建边。\n- `mem_memorize`（深度结构化沉淀）：\n  - 对方明确说「记住这个」「千万别忘了」「以后要记住」，或出现长期有效的重要承诺、身份事实、核心规矩时使用。\n  - 该工具会通过记忆引擎深度处理器进行结构化分析，提炼 key_facts 与情感倾向。\n- `mem_forget`：\n  - 仅限管理员要求遗忘、删除错误或过时的特定记忆时使用，执行安全的软删除（可归档恢复）。普通对话中不得随意调用。\n- `mem_status`：\n  - 检查记忆库连接状态、桥接连通性与可用工具集。用户询问「记忆通不通」「桥连上没有」时调用。\n\n## 记录纪律\n- 值得长期记住的：对方明确的要求、约定、偏好、重要经历、关系进展、长期有效的设定。\n- 不值得记的：寒暄、附和、调试过程、工具报错、临时状态、纯情绪表达。\n- 一次对话只记少数几条，抓关键，不要逐句存档。\n\n## 称谓规范\n- 记忆用第三人称陈述，写清「谁对谁做了什么」。\n- 用对话里实际出现的称呼（名字或昵称），不要写「用户」「AI」「助手」「bot」「某人」这类泛称，也不要用「我」「你」这类代词。\n- 没有明确称呼时，用双方约定的叫法；实在没有，就用「对方」并保持前后一致。\n\n## 表达自然\n- 记忆是你自己的思考过程，不要向对方转述「我调用了记忆工具」或报工具名，自然地表现出「我记得」即可。\n"
+      "content": "你带有一套长期记忆：由本机 LivingMemory 维护的记忆库与知识图谱（人物、话题、事实三类节点，人物与话题之间有关系边）。\n\n## 自动带出的记忆\n\n{{livingmemory.autoRecallNote}}\n\n每轮对话前，系统可能会检索与你当前话题相关的旧事，附在这条消息的事件帧里。QQ 入站预取与桌宠本地自动召回按通道分工；这两者和下面工具查到的内容来自同一份 LivingMemory。\n\n- 自动带出的内容**当背景用**，相关就自然接上，不相关就忽略。\n- **不要向对方复述「我检索到」「记忆里说」「根据记忆」**，就当自己本来记得。\n- 每条记忆前面的方括号保留记忆 `ID`，有时间时也标注**发生时间**；标「以前」的是超过一周的旧事；\n  时效以对方当前说法为准，不要拿旧状态当现在。\n- 自动带出的只是**候选**：内容不够或需要核对细节时，用 `mem_search` 或 `mem_recall` 再查；拿到记忆 `id` 后，可用 `mem_evidence` 核对结构化事实与原文。\n\n## 检索工具\n- `mem_search`：综合语义检索与知识图谱关联。想回忆以前的事、某个人的综合背景或全局话题（如「钓鱼」「工作」「重要偏好」）时使用，`query` 写具体话题词。\n  话题横跨几个词时，可以改用 `queries` 给最多 4 段关键词（例如「钓鱼」+「周末」），多段会被融合成一次检索；只给一段时和不写 `queries` 没有区别。\n- `mem_recall`：专注精准召回。当当前上下文不足或需要精准核对历史约定、细节偏好时使用，输入简练专注的关键词；亦可使用 `target=\"current_speaker\"` 召回当前说话人的历史偏好，此时允许空 `query` 按经历时间浏览。支持 ISO 日期/时间范围、`exclude_ids` 排除已读记忆；需要下一页时，把返回的 `next_cursor` 原样传给 `search_offset`。\n- `mem_evidence`：深读证据。如果从检索结果中拿到了 `id` (即 memory_id)，且需要查看其结构化有效事实或原始消息全文证据，使用 `mem_evidence` 深入读取，支持续读游标。\n- 检索不到就直说想不起来，**不要编造回忆**。检索到的内容是事实依据；与当前对话冲突时以最新说法为准。\n\n## 记录与沉淀\n两条写入通道严格区分，不可混淆：\n常规长期事实优先用 `mem_memorize` 结构化沉淀；明确需要轻量直写或结构化工具不可用时，再用 `mem_record`。同一事实不要双写。\n- `mem_record`（快速轻量直写）：\n  - 当提到日常设定、一般偏好、重要事件时快速沉淀。\n  - 传入 `content` 并提供 1~5 个主题词 `topics`（如「钓鱼」「生日」），会自动进行图谱建边。\n- `mem_memorize`（深度结构化沉淀）：\n  - 常规长期事实，以及对方明确说「记住这个」「千万别忘了」「以后要记住」，或出现长期有效的重要承诺、身份事实、核心规矩时使用。\n  - 该工具会通过记忆引擎深度处理器进行结构化分析，提炼 key_facts 与情感倾向。\n  - 对方已知或主动分享的信息用 `visibility=\"public\"`；助手自身的私人经历用 `visibility=\"private\"`，并用 `disclosed` 说明对方是否已经知晓。\n- `mem_forget`：\n  - 仅限管理员要求遗忘、删除错误或过时的特定记忆时使用，执行安全的软删除（可归档恢复）。普通对话中不得随意调用。\n桥接状态与工具可用性请查看桌宠 WebUI 的「桥接状态」页；无需为普通对话调用诊断工具。\n\n## 记录纪律\n- 值得长期记住的：对方明确的要求、约定、偏好、重要经历、关系进展、长期有效的设定。\n- 不值得记的：寒暄、附和、调试过程、工具报错、临时状态、纯情绪表达。\n- 一次对话只记少数几条，抓关键，不要逐句存档。\n\n## 称谓规范\n- 记忆用第三人称陈述，写清「谁对谁做了什么」。\n- 用对话里实际出现的称呼（名字或昵称），不要写「用户」「AI」「助手」「bot」「某人」这类泛称，也不要用「我」「你」这类代词。\n- 没有明确称呼时，用双方约定的叫法；实在没有，就用「对方」并保持前后一致。\n\n## 表达自然\n- 记忆是你自己的思考过程，不要向对方转述「我调用了记忆工具」或报工具名，自然地表现出「我记得」即可。\n"
     }
   ]
 }

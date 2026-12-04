@@ -47,6 +47,7 @@ function isPureInjectedMemoryLine(text: string): boolean {
     !s ||
     /^-\s*\[20\d{2}-\d{2}-\d{2}\b/.test(s) ||
     /^-\s*\[(?:以前·)?\d{1,2}月\d{1,2}日\]/.test(s) ||
+    /^-\s*\[ID:\s*[^\]]+\]/.test(s) ||
     /^【(?:相关记忆|长期记忆)】/.test(s) ||
     /^用户档案[：:]/.test(s) ||
     /^【LivingMemory\s+(?:记忆检索结果|记忆召回|记忆证据|桥接状态)/.test(s) ||
@@ -107,7 +108,8 @@ export function eventToTurn(event: EventEnvelope): ChatTurn | null {
 
   if (type === 'desktop-pet.self' && metaString(meta, 'kind') === 'say') {
     const content = stripWorldSuffix((event.text || '').trim());
-    return content && !isPureInjectedMemoryLine(content) ? { role: 'assistant', content } : null;
+    const umo = metaString(meta, 'umo');
+    return content && !isPureInjectedMemoryLine(content) ? { role: 'assistant', content, ...(umo ? { umo } : {}) } : null;
   }
 
   if (!USER_MESSAGE_TYPES.has(type)) return null;

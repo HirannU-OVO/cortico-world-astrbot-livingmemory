@@ -6,13 +6,18 @@ import assert from 'node:assert/strict';
 
 const { LivingMemoryWorld } = await import('../src/index.ts');
 
+globalThis.fetch = async () => new Response(JSON.stringify({
+  ok: true, livingmemory_connected: true, memory_share_mode: 'shared', default_persona_id: '测试人格',
+}));
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function makeWorld(searchImpl) {
+async function makeWorld(searchImpl) {
   const world = new LivingMemoryWorld({
     cfg: { enabled: true, bridgeUrl: 'http://127.0.0.1:6198', timeoutMs: 5000, recallTopK: 3 },
     timezone: 'Asia/Shanghai',
   });
+  await world.probeHealth();
   world.client = { search: searchImpl };
   world.lastHealth = { memory_share_mode: 'shared', default_persona_id: '测试人格' };
   world.recentInboundSession = '测试人格:FriendMessage:1';
@@ -22,7 +27,7 @@ function makeWorld(searchImpl) {
 
 // 1) 检索超时 → 3 秒内返回 null
 {
-  const world = makeWorld(async () => {
+  const world = await makeWorld(async () => {
     await sleep(10_000);
     return [{ content: '不该等到这里' }];
   });
@@ -36,7 +41,7 @@ function makeWorld(searchImpl) {
 
 // 2) 检索抛错 → 返回 null，不抛出
 {
-  const world = makeWorld(async () => {
+  const world = await makeWorld(async () => {
     throw new Error('模拟桥接异常');
   });
   const out = await world.renderLiveRecall(3, ['测试查询'], '测试人格:FriendMessage:1');
@@ -46,7 +51,7 @@ function makeWorld(searchImpl) {
 
 // 3) 快速返回 → 正常产出
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '小林喜欢看海', metadata: { create_time: Date.now() / 1000 } },
   ]);
   const out = await world.renderLiveRecall(3, ['看海'], '测试人格:FriendMessage:1');
@@ -59,7 +64,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 4) 跨会话投递：排块会话与当前批次不一致 → 丢弃
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '只属于私聊的记忆', metadata: { create_time: Date.now() / 1000 } },
   ]);
   world.recentInboundSession = '测试人格:GroupMessage:123456789';
@@ -70,7 +75,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 5) seed 按会话记录
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '私聊记忆', metadata: { create_time: Date.now() / 1000 } },
   ]);
   world.recentInboundSession = '测试人格:FriendMessage:1';
@@ -82,7 +87,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 6) 启动首批无批次：放行
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '启动首批记忆', metadata: { create_time: Date.now() / 1000 } },
   ]);
   world.recentInboundSession = '';
@@ -95,7 +100,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 7) handoff 首批无批次：放行
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '交接后记忆', metadata: { create_time: Date.now() / 1000 } },
   ]);
   world.recentInboundSession = '';
@@ -107,7 +112,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 8) 未探测：召回跳过
 {
-  const world = makeWorld(async () => {
+  const world = await makeWorld(async () => {
     throw new Error('不该检索');
   });
   world.lastHealth = null;
@@ -118,7 +123,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 9) 未探测：写入跳过
 {
-  const world = makeWorld(async () => []);
+  const world = await makeWorld(async () => []);
   world.lastHealth = null;
   let pushed = 0;
   world.client.pushChat = async () => { pushed += 1; return 1; };
@@ -132,7 +137,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 10) 探测到 pet_only：正常召回
 {
-  const world = makeWorld(async () => [
+  const world = await makeWorld(async () => [
     { id: 1, content: '桌宠自己的记忆', metadata: { create_time: Date.now() / 1000 } },
   ]);
   world.lastHealth = { memory_share_mode: 'pet_only', default_persona_id: '测试人格' };
@@ -168,7 +173,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 
 // 12) captureIncoming 按 session 分组推送
 {
-  const world = makeWorld(async () => []);
+  const world = await makeWorld(async () => []);
   world.lastHealth = { memory_share_mode: 'shared', default_persona_id: '测试人格' };
   const calls = [];
   world.client.pushChat = async (turns, sid) => { calls.push([sid, turns.length]); return turns.length; };
@@ -210,7 +215,7 @@ console.log('✓ render 3 秒自兜底：全部通过');
 // 14) 同轮多排：只保留最新 inbound 会话的召回
 {
   const seen = [];
-  const world = makeWorld(async (_q, _limit, _kw, _persona, sessionId) => {
+  const world = await makeWorld(async (_q, _limit, _kw, _persona, sessionId) => {
     seen.push(sessionId);
     return [{ id: 1, content: '同轮记忆', metadata: { create_time: Date.now() / 1000 } }];
   });

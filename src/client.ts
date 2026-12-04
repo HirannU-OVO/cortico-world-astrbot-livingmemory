@@ -13,7 +13,7 @@ export interface MemorySearchResult {
   importance?: number;
   session_id?: string;
   persona_id?: string;
-  create_time?: number;
+  create_time?: number | string;
   source_messages?: any[];
 }
 
@@ -25,6 +25,14 @@ export interface ChatTurn {
   session_id?: string;
   /** 从事件带出的原始 umo，仅用于推导会话，发送前剔除 */
   umo?: string;
+}
+
+export interface MemoryScope {
+  session_id?: string;
+  persona_id?: string;
+  memory_mode?: 'shared' | 'pet_only';
+  user_id?: string;
+  extra_scopes?: string[];
 }
 
 export interface UpstreamCapabilityInfo {
@@ -59,6 +67,8 @@ export interface LivingMemoryHealth {
   usage_mode?: string;
   memory_share_mode?: string;
   group_memory_read_enabled?: boolean;
+  group_memory_read_scope?: 'all' | 'allowlist' | 'off' | string;
+  group_memory_write_scope?: 'all' | 'allowlist' | 'off' | string;
   default_session_id?: string;
   default_persona_id?: string;
   pet_persona_id?: string;
@@ -83,6 +93,7 @@ export interface LivingMemoryHealth {
   identity_warning?: string | null;
   persona_warning?: string | null;
   stats?: Record<string, any>;
+  missing_session_total?: number;
 }
 
 export interface ManifestToolDef {
@@ -167,6 +178,18 @@ export class LivingMemoryClient {
     return this.request<ManifestResponse>('/api/tools/manifest', { method: 'GET' });
   }
 
+  async profile(sessionId: string, personaId = '', memoryMode = ''): Promise<string> {
+    const data = await this.request<{ ok: boolean; profile_text?: string }>('/api/memory/profile', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(personaId ? { persona_id: personaId } : {}),
+        ...(memoryMode ? { memory_mode: memoryMode } : {}),
+      }),
+    });
+    return data.ok ? String(data.profile_text || '').trim() : '';
+  }
+
   /**
    * 检索记忆。
    *
@@ -227,13 +250,7 @@ export class LivingMemoryClient {
       // 去掉该参数重试一次，保证桌宠升级、桥没升级时仍能检索。
       const field = (err as { field?: string })?.field;
       if (personaId && field === 'persona_id') {
-        this.personaUnsupported = true;
-        if (!this.personaWarned) {
-          this.personaWarned = true;
-          console.warn(
-            '[LivingMemory] 桥端版本不支持 persona_id，已自动降级为不传该参数（检索功能不受影响）',
-          );
-        }
+        this.markPersonaUnsupported();
         return await call(false);
       }
       throw err;
@@ -264,84 +281,46 @@ export class LivingMemoryClient {
     return data.memory_id;
   }
 
-  async memorize(params: {
+  async memorize(params: MemoryScope & {
     content: string;
     topics?: string[];
     key_facts?: string[];
     sentiment?: string;
     importance?: number;
     reason?: string;
-  }): Promise<{ ok: boolean; memory_id: number; content: string; importance: number; topics: string[]; status: string }> {
-    const payload: Record<string, any> = {
-      content: params.content,
-      ...(this.config.sessionId ? { session_id: this.config.sessionId } : {}),
-    };
-    if (params.topics?.length) payload.topics = params.topics;
-    if (params.key_facts?.length) payload.key_facts = params.key_facts;
-    if (params.sentiment) payload.sentiment = params.sentiment;
-    if (typeof params.importance === 'number') payload.importance = params.importance;
-    if (params.reason) payload.reason = params.reason;
-
-    return this.request('/api/memory/memorize', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    visibility?: 'public' | 'private';
+    disclosed?: boolean;
+  }, activeSession = ''): Promise<{ ok: boolean; memory_id: number; content: string; importance: number; topics: string[]; status: string }> {
+    return this.callTool('mem_memorize', '/api/memory/memorize', 'POST', params, activeSession);
   }
 
-  async recall(params: {
-    query: string;
+  async recall(params: MemoryScope & {
+    query?: string;
     limit?: number;
     include_source?: boolean;
     target?: string;
-    start_time?: number;
-    end_time?: number;
-  }): Promise<{ ok: boolean; query: string; count: number; results: MemorySearchResult[] }> {
-    const payload: Record<string, any> = {
-      query: params.query,
-      ...(this.config.sessionId ? { session_id: this.config.sessionId } : {}),
-    };
-    if (typeof params.limit === 'number') payload.limit = params.limit;
-    if (typeof params.include_source === 'boolean') payload.include_source = params.include_source;
-    if (params.target) payload.target = params.target;
-    if (typeof params.start_time === 'number') payload.start_time = params.start_time;
-    if (typeof params.end_time === 'number') payload.end_time = params.end_time;
-
-    return this.request('/api/memory/recall', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    start_time?: number | string;
+    end_time?: number | string;
+    exclude_ids?: number[];
+    search_offset?: string;
+    cursor?: string;
+  }, activeSession = ''): Promise<{ ok: boolean; query: string; count: number; results: MemorySearchResult[]; has_more?: boolean; next_cursor?: string; status?: string }> {
+    return this.callTool('mem_recall', '/api/memory/recall', 'POST', params, activeSession);
   }
 
-  async evidence(params: {
+  async evidence(params: MemoryScope & {
     memory_id: number;
     include_source?: boolean;
     cursor?: string;
-  }): Promise<Record<string, any>> {
-    const payload: Record<string, any> = {
-      memory_id: params.memory_id,
-    };
-    if (typeof params.include_source === 'boolean') payload.include_source = params.include_source;
-    if (params.cursor) payload.cursor = params.cursor;
-
-    return this.request('/api/memory/evidence', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  }, activeSession = ''): Promise<Record<string, any>> {
+    return this.callTool('mem_evidence', '/api/memory/evidence', 'POST', params, activeSession);
   }
 
-  async forget(params: {
+  async forget(params: MemoryScope & {
     memory_ids: number[];
     reason?: string;
-  }): Promise<{ ok: boolean; action: string; archived_count: number; memory_ids: number[] }> {
-    const payload: Record<string, any> = {
-      memory_ids: params.memory_ids,
-    };
-    if (params.reason) payload.reason = params.reason;
-
-    return this.request('/api/memory/forget', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  }, activeSession = ''): Promise<{ ok: boolean; action: string; archived_count: number; memory_ids: number[] }> {
+    return this.callTool('mem_forget', '/api/memory/forget', 'POST', params, activeSession);
   }
 
   async callTool(
@@ -349,18 +328,36 @@ export class LivingMemoryClient {
     endpoint: string,
     httpMethod: string,
     args: Record<string, any>,
+    activeSession = '',
   ): Promise<any> {
     if (httpMethod.toUpperCase() === 'GET') {
       return this.request(endpoint, { method: 'GET' });
     }
-    const payload = {
-      ...args,
-      ...(this.config.sessionId && !args.session_id ? { session_id: this.config.sessionId } : {}),
-    };
-    return this.request(endpoint, {
+    const payload = { ...args };
+    const session = [args.session_id, activeSession, this.config.sessionId]
+      .find(value => typeof value === 'string' && value.trim());
+    delete payload.session_id;
+    if (session) payload.session_id = session.trim();
+    if (toolName === 'mem_search' && this.personaUnsupported) delete payload.persona_id;
+    const call = () => this.request(endpoint, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    try {
+      return await call();
+    } catch (err: any) {
+      if (toolName !== 'mem_search' || err?.field !== 'persona_id' || !payload.persona_id) throw err;
+      this.markPersonaUnsupported();
+      delete payload.persona_id;
+      return call();
+    }
+  }
+
+  private markPersonaUnsupported(): void {
+    this.personaUnsupported = true;
+    if (this.personaWarned) return;
+    this.personaWarned = true;
+    console.warn('[LivingMemory] 桥端版本不支持 persona_id，已自动降级为不传该参数（检索功能不受影响）');
   }
 
   async pushChat(turns: ChatTurn[], sessionId = '', memoryMode = ''): Promise<number> {
